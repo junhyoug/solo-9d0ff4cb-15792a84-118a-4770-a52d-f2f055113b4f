@@ -29,6 +29,25 @@ MT_DOCKER_INDEX = "application/vnd.docker.manifest.list.v2+json"
 MANIFEST_MEDIA_TYPES = {MT_OCI_MANIFEST, MT_DOCKER_MANIFEST}
 INDEX_MEDIA_TYPES = {MT_OCI_INDEX, MT_DOCKER_INDEX}
 
+# Descriptor media types the garbage collector recognises while tracing
+# references.  Anything outside these sets aborts the GC run untouched.
+CONFIG_MEDIA_TYPES = {
+    "application/vnd.oci.image.config.v1+json",
+    "application/vnd.docker.container.image.v1+json",
+}
+LAYER_MEDIA_TYPES = {
+    "application/vnd.oci.image.layer.v1.tar",
+    "application/vnd.oci.image.layer.v1.tar+gzip",
+    "application/vnd.oci.image.layer.v1.tar+zstd",
+    "application/vnd.oci.image.layer.nondistributable.v1.tar",
+    "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip",
+    "application/vnd.oci.image.layer.nondistributable.v1.tar+zstd",
+    "application/vnd.docker.image.rootfs.diff.tar",
+    "application/vnd.docker.image.rootfs.diff.tar.gzip",
+    "application/vnd.docker.image.rootfs.foreign.diff.tar",
+    "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip",
+}
+
 DEFAULT_CHUNK_SIZE = 1024 * 1024  # 1 MiB per read while hashing blobs
 
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -69,6 +88,11 @@ def validate_digest(digest: str) -> str:
 def canonical_json(obj) -> bytes:
     """Deterministic JSON encoding used for every object we store."""
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def blob_digest(data: bytes) -> str:
+    """Content digest of ``data`` — known before the blob is written."""
+    return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
 def build_image_index(manifests, revision: str):
@@ -166,7 +190,7 @@ class OciLayout:
         concurrent readers never see a partial blob, and writing the same
         content twice is a no-op.
         """
-        digest = "sha256:" + hashlib.sha256(data).hexdigest()
+        digest = blob_digest(data)
         path = self.blob_path(digest)
         if os.path.isfile(path):
             return digest

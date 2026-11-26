@@ -27,6 +27,7 @@ from .oci import (
     OciError,
     OciLayout,
     TagConflictError,
+    blob_digest,
     build_image_index,
     validate_digest,
 )
@@ -60,6 +61,10 @@ class ReleaseJob:
             "bytes_total": 0,
         }
         self.result = None
+        # Digest of the index blob this job has written (or is about to
+        # write) but not yet tagged.  Registered before the blob hits disk
+        # so a concurrent GC run keeps it until this job ends.
+        self.written_index_digest = None
         self.lock = threading.Lock()
 
     def to_dict(self) -> dict:
@@ -81,12 +86,15 @@ class ReleaseJob:
 
 class ReleaseManager:
     def __init__(self, layout: OciLayout, chunk_size: int = DEFAULT_CHUNK_SIZE,
-                 pre_commit_hook=None):
+                 pre_commit_hook=None, pre_tag_hook=None):
         self.layout = layout
         self.chunk_size = chunk_size
         # Test/demo hook invoked after successful verification, just before
         # the index is written and the tag is moved.
         self.pre_commit_hook = pre_commit_hook
+        # Test/demo hook invoked after the index blob is written but before
+        # the tag is moved.
+        self.pre_tag_hook = pre_tag_hook
         self._jobs: dict[str, ReleaseJob] = {}
         self._lock = threading.Lock()
 
@@ -121,6 +129,28 @@ class ReleaseManager:
         with self._lock:
             return sorted(self._jobs.values(), key=lambda j: j.created,
                           reverse=True)
+
+    def protected_digests(self) -> dict:
+        """Digests a GC run must keep because in-flight releases use them.
+
+        Returns ``{"manifests": {...}, "blobs": {...}}``: the per-arch
+        manifests of every non-terminal job (GC expands them to their
+        config/layer closure) and index blobs already written but not yet
+        tagged.  Protection lasts until the release task ends; a finished
+        release is covered by its tag, a conflicted/failed one becomes
+        collectable garbage.
+        """
+        manifests, blobs = set(), set()
+        with self._lock:
+            jobs = list(self._jobs.values())
+        for job in jobs:
+            with job.lock:
+                if job.status in TERMINAL:
+                    continue
+                manifests.update((job.amd64, job.arm64))
+                if job.written_index_digest:
+                    blobs.add(job.written_index_digest)
+        return {"manifests": manifests, "blobs": blobs}
 
     # ------------------------------------------------------------------
     # pipeline
@@ -224,7 +254,15 @@ class ReleaseManager:
             ],
             revision,
         )
-        index_digest = self.layout.write_blob(index_bytes)
+        index_digest = blob_digest(index_bytes)
+        with job.lock:
+            # Register before the blob is visible on disk so a GC run that
+            # snapshots protected digests either sees it here or lists blob
+            # files before it exists — never an unprotected window.
+            job.written_index_digest = index_digest
+        self.layout.write_blob(index_bytes)
+        if self.pre_tag_hook:
+            self.pre_tag_hook(job)
         tag_descriptor = {
             "mediaType": MT_OCI_INDEX,
             "digest": index_digest,

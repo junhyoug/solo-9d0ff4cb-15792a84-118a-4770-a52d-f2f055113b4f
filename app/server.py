@@ -13,16 +13,22 @@ from .oci import (
     OciError,
     OciLayout,
 )
+from .gc import GcBusyError, GcManager
 from .releases import ReleaseManager
 
 
-def create_app(layout_path, chunk_size=DEFAULT_CHUNK_SIZE, pre_commit_hook=None):
+def create_app(layout_path, chunk_size=DEFAULT_CHUNK_SIZE, pre_commit_hook=None,
+               pre_tag_hook=None, gc_post_scan_hook=None):
     app = Flask(__name__)
     layout = OciLayout(layout_path)
     manager = ReleaseManager(layout, chunk_size=chunk_size,
-                             pre_commit_hook=pre_commit_hook)
+                             pre_commit_hook=pre_commit_hook,
+                             pre_tag_hook=pre_tag_hook)
+    gc_manager = GcManager(layout, manager, chunk_size=chunk_size,
+                           post_scan_hook=gc_post_scan_hook)
     app.extensions["oci_layout"] = layout
     app.extensions["release_manager"] = manager
+    app.extensions["gc_manager"] = gc_manager
 
     @app.get("/")
     def index_page():
@@ -92,6 +98,25 @@ def create_app(layout_path, chunk_size=DEFAULT_CHUNK_SIZE, pre_commit_hook=None)
         job = manager.get(job_id)
         if job is None:
             return jsonify({"error": f"发布任务不存在: {job_id}"}), 404
+        return jsonify({"job": job.to_dict()})
+
+    @app.post("/api/gc")
+    def start_gc():
+        try:
+            job = gc_manager.submit()
+        except GcBusyError as exc:
+            return jsonify({"error": str(exc)}), 409
+        return jsonify({"job": job.to_dict()}), 202
+
+    @app.get("/api/gc")
+    def list_gc():
+        return jsonify({"jobs": [j.to_dict() for j in gc_manager.list_jobs()]})
+
+    @app.get("/api/gc/<job_id>")
+    def gc_detail(job_id):
+        job = gc_manager.get(job_id)
+        if job is None:
+            return jsonify({"error": f"回收任务不存在: {job_id}"}), 404
         return jsonify({"job": job.to_dict()})
 
     @app.errorhandler(OciError)

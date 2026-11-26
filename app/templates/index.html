@@ -32,9 +32,9 @@
   .banner.ok { background: #dafbe1; border: 1px solid #4ac26b66; color: var(--ok); }
   .banner.warn { background: #fff8c5; border: 1px solid #d4a72c66; color: var(--warn); }
   .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; }
-  .pill.verifying, .pill.committing { background: #fff8c5; color: var(--warn); }
+  .pill.verifying, .pill.committing, .pill.scanning, .pill.rechecking, .pill.deleting { background: #fff8c5; color: var(--warn); }
   .pill.done { background: #dafbe1; color: var(--ok); }
-  .pill.failed, .pill.conflict { background: #ffebe9; color: var(--bad); }
+  .pill.failed, .pill.conflict, .pill.stale { background: #ffebe9; color: var(--bad); }
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
   .row > label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; flex: 1; min-width: 220px; }
   #tag-detail { font-size: 13px; }
@@ -86,6 +86,18 @@
     <h2>发布记录</h2>
     <table id="jobs-table">
       <thead><tr><th>ID</th><th>标签</th><th>状态</th><th>进度</th><th>信息</th><th>结果</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>空间回收 <button id="gc-run" style="float:right">扫描并回收</button></h2>
+    <p class="muted" style="font-size:13px;margin:0 0 10px">
+      只清理 <code>blobs/sha256</code> 下已无任何引用的摘要文件（嵌套索引、清单、配置、层全部保留）。
+      索引/清单读不了、校验失败或遇到无法辨认的引用类型时，本轮一个文件也不删；
+      扫描期间标签照常可查、发布照常进行，已受理发布用到的文件与已写出未挂标签的索引会保留到任务结束。</p>
+    <table id="gc-table">
+      <thead><tr><th>ID</th><th>状态</th><th>进度</th><th>结果</th><th>信息</th></tr></thead>
       <tbody></tbody>
     </table>
   </section>
@@ -257,8 +269,88 @@ $("refresh").onclick = () => { banner(null); loadOverview(); };
 $("rel-tag").onchange = updateExpected;
 $("rel-submit").onclick = submitRelease;
 
+// ---------------------------------------------------------------------
+// 空间回收
+// ---------------------------------------------------------------------
+
+const GC_STATUS_TEXT = {scanning: "扫描中", rechecking: "复核中", deleting: "删除中",
+                        done: "完成", failed: "失败", stale: "引用已变·需重跑"};
+let notifiedGc = new Set();
+
+function fmtBytes(n) {
+  if (n == null) return "—";
+  const units = ["B", "KiB", "MiB", "GiB"];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return (i ? n.toFixed(1) : n) + " " + units[i];
+}
+
+async function runGc() {
+  if (!confirm("确认扫描并删除 blobs/sha256 下无引用的摘要文件？\n" +
+               "索引/清单不可读或引用类型无法辨认时本轮不会删除任何文件。")) return;
+  $("gc-run").disabled = true;
+  try {
+    await api("/api/gc", {method: "POST"});
+    banner(null);
+    pollGc();
+  } catch (e) {
+    banner("error", "回收提交失败：" + e.message);
+  } finally {
+    $("gc-run").disabled = false;
+  }
+}
+
+async function pollGc() {
+  const data = await api("/api/gc");
+  const tbody = document.querySelector("#gc-table tbody");
+  tbody.innerHTML = "";
+  for (const j of data.jobs) {
+    const p = j.progress || {};
+    const r = j.result || {};
+    let prog;
+    if (j.status === "deleting" || (j.status === "done" && p.delete_total != null)) {
+      prog = `${p.delete_done || 0}/${p.delete_total || 0} 删除`;
+    } else {
+      prog = `已校验 ${p.files_verified || 0} 个文件 / ${fmtBytes(p.bytes_verified || 0)}`;
+    }
+    let result = "";
+    if (j.result) {
+      result = `删除 ${r.deleted_files} 个文件 · 释放 ${fmtBytes(r.deleted_bytes)}`;
+      if (r.failures && r.failures.length) result += ` · 失败 ${r.failures.length} 项`;
+    }
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td class="mono">${j.id}</td>
+      <td><span class="pill ${j.status}">${GC_STATUS_TEXT[j.status] || j.status}</span></td>
+      <td class="muted"></td><td class="mono"></td><td></td>`;
+    tr.children[2].textContent = prog;
+    tr.children[3].textContent = result;
+    if (r.failures && r.failures.length) {
+      tr.children[3].style.color = "var(--bad)";
+      tr.children[3].title = r.failures.map(f => `${f.digest}: ${f.error}`).join("\n");
+    }
+    tr.children[4].textContent = j.message || "";
+    tbody.appendChild(tr);
+    if (["done", "failed", "stale"].includes(j.status) && !notifiedGc.has(j.id)) {
+      notifiedGc.add(j.id);
+      if (j.status === "done") {
+        const failNote = (r.failures && r.failures.length)
+          ? `，${r.failures.length} 项删除失败（详见结果列）` : "";
+        banner(r.failures && r.failures.length ? "warn" : "ok",
+               `✅ ${j.message}（${fmtBytes(r.deleted_bytes)}）${failNote}`);
+      } else if (j.status === "stale") {
+        banner("warn", `⚠️ ${j.message}`);
+      } else {
+        banner("error", `❌ ${j.message}`);
+      }
+    }
+  }
+}
+
+$("gc-run").onclick = runGc;
+
 loadOverview().catch(e => banner("error", e.message));
-setInterval(pollJobs, 1000);
+setInterval(() => { pollJobs(); pollGc().catch(() => {}); }, 1000);
+pollGc().catch(() => {});
 </script>
 </body>
 </html>
